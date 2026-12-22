@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <style>
+    :root { color-scheme: light; font-family: sans-serif; color: #1c1917; }
+    body { margin: 0; padding: 8px; background: transparent; }
+    .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    button { min-height: 38px; padding: 0 12px; border: 1px solid #d6d3d1; border-radius: 3px; background: #fff; color: #1c1917; font: inherit; cursor: pointer; }
+    button.primary { background: #14532d; color: #fff; border-color: #14532d; }
+    button:disabled { opacity: .55; cursor: default; }
+    #status { font-size: 13px; color: #57534e; }
+    #preview { margin: 8px 0 0; font-size: 13px; line-height: 1.45; color: #44403c; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <div class="row">
+    <button id="start" class="primary" type="button">Start answer capture</button>
+    <button id="stop" type="button" disabled>Stop & save answer</button>
+    <span id="status" role="status">Microphone capture is off.</span>
+  </div>
+  <p id="preview"></p>
+  <script>
+    (() => {
+      const startButton = document.getElementById("start");
+      const stopButton = document.getElementById("stop");
+      const status = document.getElementById("status");
+      const preview = document.getElementById("preview");
+      const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+      let recognition = null;
+      let captureId = "";
+      let finalText = "";
+      let interimText = "";
+      let listeningActive = false;
+      let recognitionRunning = false;
+      let restartTimer = null;
+      let restartScheduled = false;
+      let lastRenderedListeningActive = false;
+      let fatalError = "";
+
+      const post = (type, extra = {}) => window.parent.postMessage({
+        isStreamlitMessage: true,
+        type,
+        ...extra
+      }, "*");
+      const sendValue = (statusValue, error = "") => post("streamlit:setComponentValue", {
+        value: {
+          status: statusValue,
+          listening_active: listeningActive,
+          capture_id: captureId,
+          final_text: finalText,
+          interim_text: interimText,
+          answer: [finalText, interimText].filter(Boolean).join(" ").trim(),
+          error
+        }
+      });
+
+      const setButtons = () => {
+        startButton.disabled = listeningActive || !SpeechRecognition;
+        stopButton.disabled = !listeningActive;
+      };
+
+      const beginRecognition = () => {
+        if (!SpeechRecognition || !listeningActive || recognitionRunning) return;
+        if (!recognition) {
+          recognition = new SpeechRecognition();
+          recognition.continuous = true;
+          recognition.interimResults = true;
+          recognition.lang = "en-US";
+          recognition.onstart = () => {
+            recognitionRunning = true;
+            status.textContent = "Listening. Speak your answer, then stop to save it.";
+            setButtons();
+            sendValue("recording");
+          };
+          recognition.onresult = (event) => {
+            interimText = "";
+            for (let index = event.resultIndex; index < event.results.length; index += 1) {
+              const phrase = event.results[index][0].transcript.trim();
+              if (!phrase) continue;
+              if (event.results[index].isFinal) {
+                finalText = `${finalText}${finalText ? " " : ""}${phrase}`.trim();
+              } else {
+                interimText = `${interimText}${interimText ? " " : ""}${phrase}`.trim();
+              }
+            }
+            preview.textContent = [finalText, interimText].filter(Boolean).join(" ");
+            sendValue("listening");
+          };
+          recognition.onerror = (event) => {
+            const error = String(event.error || "unknown");
+            const exactErrors = new Set(["not-allowed", "network", "audio-capture"]);
+            if (exactErrors.has(error)) {
+              fatalError = error;
+              listeningActive = false;
+              if (restartTimer) clearTimeout(restartTimer);
+              restartScheduled = false;
+              status.textContent = `Speech recognition error: ${error}.`;
+              setButtons();
+              sendValue("error", error);
+              return;
+            }
+            status.textContent = `Speech recognition error: ${error}.`;
+            sendValue("error", error);
+          };
+          recognition.onend = () => {
+            recognitionRunning = false;
+            if (listeningActive && !fatalError) {
+              status.textContent = "Reconnecting microphone...";
+              setButtons();
+              sendValue("restarting");
+              if (restartTimer) clearTimeout(restartTimer);
+              restartScheduled = true;
+              restartTimer = setTimeout(() => {
+                restartTimer = null;
+                restartScheduled = false;
+                if (listeningActive) beginRecognition();
+              }, 400);
+              return;
+            }
+            if (fatalError) {
+              status.textContent = `Speech recognition error: ${fatalError}.`;
+              sendValue("error", fatalError);
+            } else if (finalText || interimText) {
+              status.textContent = "Answer captured.";
+              sendValue("captured");
+            } else {
+              status.textContent = "Microphone capture is off.";
+              sendValue("stopped");
+            }
+            setButtons();
+          };
+        }
+        try {
+          recognition.start();
+        } catch (error) {
+          recognitionRunning = false;
+          listeningActive = false;
+          const exactError = String(error && (error.name || error.message) || "start-failed");
+          status.textContent = `Speech recognition error: ${exactError}.`;
+          setButtons();
+          sendValue("error", exactError);
+        }
+      };
+
+      if (!SpeechRecognition) {
+        status.textContent = "Speech recognition is not supported by this browser.";
+        startButton.disabled = true;
+        sendValue("unsupported");
+      }
+
+      startButton.addEventListener("click", () => {
+        if (!SpeechRecognition) return;
+        captureId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        finalText = "";
+        interimText = "";
+        fatalError = "";
+        listeningActive = true;
+        preview.textContent = "";
+        setButtons();
+        sendValue("recording");
+        beginRecognition();
+      });
+
+      stopButton.addEventListener("click", () => {
+        listeningActive = false;
+        if (restartTimer) clearTimeout(restartTimer);
+        restartTimer = null;
+        restartScheduled = false;
+        status.textContent = "Saving captured answer...";
+        setButtons();
+        sendValue("stopping");
+        if (recognition && recognitionRunning) recognition.stop();
+        else sendValue(finalText || interimText ? "captured" : "stopped");
+      });
+
+      window.addEventListener("message", (event) => {
+        const message = event.data || {};
+        if (message.type !== "streamlit:render") return;
+        const args = message.args || {};
+        const wasListeningActive = lastRenderedListeningActive;
+        lastRenderedListeningActive = Boolean(args.listening_active);
+        listeningActive = lastRenderedListeningActive;
+        const answers = Array.isArray(args.video_answers) ? args.video_answers : [];
+        const current = answers.find((item) => item.capture_id === captureId);
+        if (current && !recognitionRunning) {
+          finalText = current.final_text || finalText;
+          interimText = current.interim_text || interimText;
+          preview.textContent = [finalText, interimText].filter(Boolean).join(" ");
+        }
+        setButtons();
+        if (listeningActive && !recognitionRunning && !restartScheduled) beginRecognition();
+        if (!listeningActive && restartScheduled) {
+          if (restartTimer) clearTimeout(restartTimer);
+          restartTimer = null;
+          restartScheduled = false;
+        }
+        if (!listeningActive && recognition && recognitionRunning) {
+          recognition.stop();
+        } else if (!listeningActive && wasListeningActive) {
+          sendValue(finalText || interimText ? "captured" : "stopped");
+        }
+      });
+
+      post("streamlit:componentReady", { apiVersion: 1 });
+      post("streamlit:setFrameHeight", { height: 100 });
+    })();
+  </script>
+</body>
+</html>
