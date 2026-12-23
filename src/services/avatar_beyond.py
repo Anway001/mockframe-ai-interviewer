@@ -1,7 +1,8 @@
 import json
 import os
 import re
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 from urllib.request import Request, urlopen
 
 
@@ -40,6 +41,7 @@ def upsert_speech_answer(video_answers, result):
         "text": " ".join(str(result.get("answer", "")).split()),
         "status": str(result.get("status", "idle")),
         "error": str(result.get("error", "")),
+        "captured_at": str(result.get("captured_at") or record.get("captured_at", "")),
     })
     return record
 
@@ -217,3 +219,288 @@ def _parse_labeled_turns(raw_transcript):
     if pending_question and pending_answer:
         turns.append({"question": pending_question, "answer": " ".join(pending_answer)})
     return turns
+
+
+# --- Native Beyond Presence Managed Agent transcript API -------------------
+# Docs: https://docs.bey.dev/concepts/agents/webhook-events (message/call_ended
+# webhooks) and https://docs.bey.dev/concepts/api (REST). Streamlit cannot
+# receive inbound webhooks, so this polls the same underlying conversation
+# data over REST instead: GET /v1/conversations/{id}/messages returns the
+# chronological, speaker-identified transcript. No candidate action needed.
+
+DEFAULT_BEY_API_BASE_URL = "https://api.bey.dev"
+# Conversation correlation allowance: the Bey conversation is created inside
+# the cross-origin iframe shortly after this app renders it, so its
+# started_at can precede our recorded render time only by clock/queue skew.
+_BEY_MATCH_SKEW = timedelta(seconds=120)
+_BEY_SENDER_ROLES = {
+    "ai": "interviewer",
+    "agent": "interviewer",
+    "assistant": "interviewer",
+    "interviewer": "interviewer",
+    "avatar": "interviewer",
+    "user": "candidate",
+    "candidate": "candidate",
+    "human": "candidate",
+}
+
+
+def bey_api_base_url(base_url=None):
+    return (base_url or os.getenv("BEYOND_PRESENCE_API_BASE_URL", "") or DEFAULT_BEY_API_BASE_URL).strip().rstrip("/")
+
+
+def bey_native_configured(api_key=None):
+    key = os.getenv("BEYOND_PRESENCE_API_KEY", "").strip() if api_key is None else str(api_key).strip()
+    return bool(key)
+
+
+def automatic_transcript_configured():
+    """True when a no-candidate-action transcript source exists (native Bey
+    REST API, or the external webhook transcript store)."""
+    return bey_native_configured() or bool(os.getenv("BEYOND_PRESENCE_TRANSCRIPT_API_URL", "").strip())
+
+
+def bey_agent_id_from_embed_url(embed_url=None):
+    """The Managed Agent id is the path segment after bey.chat/ in the embed URL."""
+    url = (embed_url if embed_url is not None else os.getenv("BEYOND_PRESENCE_EMBED_URL", "")).strip()
+    if not url:
+        return ""
+    path = urlparse(url).path.strip("/")
+    return path.split("/")[0] if path else ""
+
+
+def _parse_iso_datetime(value):
+    if isinstance(value, datetime):
+        parsed = value
+    elif value:
+        text = str(value).strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+    else:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _bey_request(path, api_key=None, timeout=8.0, base_url=None):
+    key = os.getenv("BEYOND_PRESENCE_API_KEY", "").strip() if api_key is None else str(api_key).strip()
+    if not key:
+        return None, "BEYOND_PRESENCE_API_KEY is not configured, so the Beyond Presence conversation API cannot be queried."
+    request = Request(
+        f"{bey_api_base_url(base_url)}{path}",
+        headers={"Accept": "application/json", "x-api-key": key},
+    )
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8")), None
+    except Exception as exc:
+        detail = f"{type(exc).__name__}: {exc}".replace(key, "[REDACTED]")
+        return None, f"Beyond Presence API request failed: {detail}"
+
+
+def normalize_bey_messages(raw_messages):
+    """Normalize Bey conversation messages to ordered, speaker-tagged turns.
+
+    Input items look like {"message": "...", "sent_at": "...", "sender": "ai"|"user"}
+    (webhook/message payloads use sender "agent" and a "text"/"content" field;
+    both are accepted). Provider order is chronological and preserved.
+    """
+    messages = []
+    for item in raw_messages or []:
+        if not isinstance(item, dict):
+            continue
+        sender = str(item.get("sender", item.get("role", ""))).strip().lower()
+        role = _BEY_SENDER_ROLES.get(sender)
+        if not role:
+            continue
+        content = " ".join(str(item.get("message", item.get("text", item.get("content", "")))).split())
+        if not content:
+            continue
+        messages.append({
+            "role": role,
+            "content": content,
+            "sent_at": str(item.get("sent_at", item.get("timestamp", "")) or ""),
+            "sender": sender,
+        })
+    return messages
+
+
+def bey_messages_to_turns(messages):
+    """Pair normalized messages into question/answer turns.
+
+    Consecutive same-speaker messages are merged (preserving first/last
+    timestamps). Returns (turns, trailing_question) where trailing_question
+    is an interviewer message with no candidate answer yet (incomplete turn).
+    """
+    merged = []
+    for item in messages or []:
+        role = item.get("role")
+        content = " ".join(str(item.get("content", "")).split())
+        if role not in ("interviewer", "candidate") or not content:
+            continue
+        sent_at = str(item.get("sent_at", "") or "")
+        if merged and merged[-1]["role"] == role:
+            merged[-1]["content"] = f"{merged[-1]['content']} {content}"
+            if sent_at:
+                merged[-1]["sent_at"] = sent_at
+        else:
+            merged.append({"role": role, "content": content, "sent_at": sent_at})
+
+    turns = []
+    pending = None
+    for item in merged:
+        if item["role"] == "interviewer":
+            if pending is not None:
+                # Previous question never answered; it stays unpaired.
+                pending = item
+            else:
+                pending = item
+        elif pending is not None:
+            turns.append({
+                "question": pending["content"],
+                "answer": item["content"],
+                "question_at": pending.get("sent_at", ""),
+                "answer_at": item.get("sent_at", ""),
+                "source": "bey_native",
+            })
+            pending = None
+    trailing_question = pending["content"] if pending else ""
+    return turns, trailing_question
+
+
+def _normalize_bey_conversation(item):
+    if not isinstance(item, dict):
+        return None
+    status = item.get("status") if isinstance(item.get("status"), dict) else {}
+    return {
+        "id": str(item.get("id", "") or ""),
+        "agent_id": str(item.get("agent_id", "") or ""),
+        "user_name": str(item.get("user_name", "") or ""),
+        "status_type": str(status.get("type", item.get("status", "")) or ""),
+        "started_at": str(status.get("started_at", item.get("started_at", "")) or ""),
+        "ended_at": str(status.get("ended_at", item.get("ended_at", "")) or ""),
+    }
+
+
+def bey_list_conversations(limit=10, api_key=None, timeout=8.0, base_url=None):
+    payload, error = _bey_request(f"/v1/conversations?limit={int(limit)}", api_key=api_key, timeout=timeout, base_url=base_url)
+    if error:
+        return {"ready": False, "conversations": [], "error": error}
+    items = payload.get("data", []) if isinstance(payload, dict) else payload
+    conversations = [c for c in (_normalize_bey_conversation(item) for item in items or []) if c and c["id"]]
+    return {"ready": True, "conversations": conversations, "error": None}
+
+
+def bey_get_conversation_messages(conversation_id, api_key=None, timeout=8.0, base_url=None):
+    payload, error = _bey_request(
+        f"/v1/conversations/{quote(str(conversation_id), safe='')}/messages",
+        api_key=api_key, timeout=timeout, base_url=base_url,
+    )
+    if error:
+        return {"ready": False, "messages": [], "error": error}
+    return {"ready": True, "messages": normalize_bey_messages(payload), "error": None}
+
+
+def resolve_bey_conversation(session_started_at=None, agent_id=None, exclude_ids=(), limit=10, api_key=None, timeout=8.0, base_url=None):
+    """Find the Bey conversation belonging to this MockFrame session.
+
+    Matching: same agent (from the embed URL), started_at at/after the
+    session start (minus a small skew), not already claimed by another
+    MockFrame session (exclude_ids), status ongoing/completed. Most recent
+    match wins.
+    """
+    listed = bey_list_conversations(limit=limit, api_key=api_key, timeout=timeout, base_url=base_url)
+    if not listed["ready"]:
+        return {"ready": False, "conversation_id": "", "status_type": "", "started_at": "", "error": listed["error"]}
+    excluded = {str(item) for item in exclude_ids or () if str(item)}
+    session_start = _parse_iso_datetime(session_started_at)
+    earliest = session_start - _BEY_MATCH_SKEW if session_start else None
+    candidates = []
+    for conv in listed["conversations"]:
+        if conv["id"] in excluded:
+            continue
+        if agent_id and conv["agent_id"] and conv["agent_id"] != agent_id:
+            continue
+        if conv["status_type"] == "to_start":
+            continue
+        started = _parse_iso_datetime(conv["started_at"])
+        if earliest and started and started < earliest:
+            continue
+        candidates.append((started or datetime.min.replace(tzinfo=timezone.utc), conv))
+    if not candidates:
+        return {
+            "ready": False, "conversation_id": "", "status_type": "", "started_at": "",
+            "error": "No Beyond Presence conversation for this agent has started since this interview session began yet.",
+        }
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    chosen = candidates[0][1]
+    return {
+        "ready": True,
+        "conversation_id": chosen["id"],
+        "status_type": chosen["status_type"],
+        "started_at": chosen["started_at"],
+        "error": None,
+    }
+
+
+def load_bey_transcript(conversation_id=None, session_started_at=None, agent_id=None, exclude_ids=(), api_key=None, timeout=8.0, base_url=None):
+    """Retrieve the native Bey transcript for one interview session.
+
+    With conversation_id, that conversation is used directly (manual entry or
+    a previously resolved/pinned id). Without it, the conversation is resolved
+    from the agent + session start window. Returns normalized messages plus
+    paired turns, preserving order and timestamps.
+    """
+    base = {
+        "ready": False, "source": "bey_native", "conversation_id": "",
+        "status_type": "", "complete": False, "messages": [], "turns": [],
+        "trailing_question": "", "error": None,
+    }
+    if not bey_native_configured(api_key):
+        base["error"] = "BEYOND_PRESENCE_API_KEY is not configured, so the Beyond Presence conversation API cannot be queried."
+        return base
+
+    status_type = ""
+    resolved_id = str(conversation_id or "").strip()
+    if not resolved_id:
+        resolved = resolve_bey_conversation(
+            session_started_at=session_started_at, agent_id=agent_id,
+            exclude_ids=exclude_ids, api_key=api_key, timeout=timeout, base_url=base_url,
+        )
+        if not resolved["ready"]:
+            base["error"] = resolved["error"]
+            return base
+        resolved_id = resolved["conversation_id"]
+        status_type = resolved["status_type"]
+    else:
+        # Refresh status so callers know whether the call has ended.
+        payload, error = _bey_request(
+            f"/v1/conversations/{quote(resolved_id, safe='')}",
+            api_key=api_key, timeout=timeout, base_url=base_url,
+        )
+        if not error and isinstance(payload, dict):
+            normalized = _normalize_bey_conversation(payload)
+            if normalized:
+                status_type = normalized["status_type"]
+
+    fetched = bey_get_conversation_messages(resolved_id, api_key=api_key, timeout=timeout, base_url=base_url)
+    if not fetched["ready"]:
+        base.update({"conversation_id": resolved_id, "status_type": status_type, "error": fetched["error"]})
+        return base
+    turns, trailing_question = bey_messages_to_turns(fetched["messages"])
+    base.update({
+        "ready": True,
+        "conversation_id": resolved_id,
+        "status_type": status_type,
+        "complete": status_type == "completed",
+        "messages": fetched["messages"],
+        "turns": turns,
+        "trailing_question": trailing_question,
+        "error": None if (turns or fetched["messages"]) else "The Beyond Presence conversation has no messages yet.",
+    })
+    return base

@@ -3,6 +3,7 @@ import hashlib
 import json
 import logging
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 import uuid
 
@@ -16,11 +17,22 @@ from src.models.schemas import ResumeAnalysis
 from src.services.auth import create_user, init_auth_db, verify_user
 from src.services.avatar_beyond import (
     add_session_correlation,
+    automatic_transcript_configured,
     avatar_configuration,
+    bey_agent_id_from_embed_url,
+    bey_native_configured,
+    load_bey_transcript,
     load_call_ended_transcript,
     upsert_speech_answer,
 )
-from src.services.database import init_db, list_interviews, save_interview
+from src.services.database import (
+    claim_bey_conversation,
+    claimed_bey_conversation_ids,
+    init_db,
+    list_interviews,
+    save_interview,
+    save_transcript_snapshot,
+)
 from src.services.demo_data import DEMO_PROFILE, DEMO_RESUME, DEMO_TRANSCRIPT
 from src.services.interview_engine import InterviewEngine
 from src.services.llm_groq import GroqService
@@ -81,6 +93,14 @@ st.session_state.setdefault("video_stt_error", "")
 st.session_state.setdefault("video_answers", [])
 st.session_state.setdefault("listening_active", False)
 st.session_state.setdefault("video_stop_pending", False)
+st.session_state.setdefault("video_session_started_at", "")
+st.session_state.setdefault("bey_conversation_id", "")
+st.session_state.setdefault("transcript_source", "")
+st.session_state.setdefault("video_messages", [])
+st.session_state.setdefault("transcript_status", "idle")
+st.session_state.setdefault("transcript_complete", False)
+st.session_state.setdefault("video_trailing_question", "")
+st.session_state.setdefault("force_browser_stt", False)
 st.session_state.setdefault("unverified_session", False)
 st.session_state.setdefault("asked_questions", [])
 st.session_state.setdefault("answer_notes", [])
@@ -122,7 +142,11 @@ def append_video_turns(turns):
         key = (question.lower(), answer.lower())
         if not question or not answer or key in existing:
             continue
-        imported.append({"question": question, "answer": answer})
+        stored = {"question": question, "answer": answer}
+        for field in ("question_at", "answer_at", "source"):
+            if item.get(field):
+                stored[field] = item[field]
+        imported.append(stored)
         existing.add(key)
         messages, transcript = video_turns_to_conversation([{"question": question, "answer": answer}])
         st.session_state.messages.extend(messages)
@@ -135,6 +159,124 @@ def append_video_turns(turns):
         st.session_state.get("question_count", 1), len(imported)
     )
     return added
+
+
+def _now_iso():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def persist_transcript_snapshot(status=None):
+    """Save the current video/text transcript to the DB (interrupted-session safe)."""
+    if not st.session_state.get("video_session_id"):
+        return False
+    if status is None:
+        status = "finalized" if st.session_state.get("transcript_complete") else "in_progress"
+    try:
+        return save_transcript_snapshot(
+            st.session_state.video_session_id,
+            candidate_name=st.session_state.get("candidate_name", ""),
+            target_role=st.session_state.get("target_role", ""),
+            mode=st.session_state.get("mode", ""),
+            user_email=st.session_state.get("authenticated_user") or None,
+            source=st.session_state.get("transcript_source", ""),
+            bey_conversation_id=st.session_state.get("bey_conversation_id", ""),
+            status=status,
+            messages=st.session_state.get("video_messages") or st.session_state.get("transcript") or [],
+            turns=st.session_state.get("video_turns", []),
+            trailing_question=st.session_state.get("video_trailing_question", ""),
+        )
+    except Exception:
+        logger.exception("Transcript snapshot could not be saved")
+        return False
+
+
+def sync_bey_transcript():
+    """Fetch the native Beyond Presence conversation transcript into session state.
+
+    Returns the load_bey_transcript result (with an ``added`` turn count), or
+    None when no Bey API key is configured.
+    """
+    if not bey_native_configured():
+        return None
+    pinned = (
+        st.session_state.get("bey_conversation_id", "")
+        or str(st.session_state.get("video_call_id", "") or "").strip()
+        or None
+    )
+    result = load_bey_transcript(
+        conversation_id=pinned,
+        session_started_at=st.session_state.get("video_session_started_at", ""),
+        agent_id=bey_agent_id_from_embed_url(),
+        exclude_ids=claimed_bey_conversation_ids(exclude_session_id=st.session_state.get("video_session_id", "")),
+    )
+    conversation_id = result.get("conversation_id") or ""
+    if conversation_id:
+        owns_claim = claim_bey_conversation(conversation_id, st.session_state.get("video_session_id", ""))
+        if not owns_claim and not pinned:
+            result = {**result, "ready": False, "error": "That Beyond Presence conversation is already attached to another interview session."}
+            return result
+        st.session_state.bey_conversation_id = conversation_id
+    if not result.get("ready") and not result.get("messages"):
+        return result
+    st.session_state.video_messages = result.get("messages", [])
+    st.session_state.transcript_source = "bey_native"
+    st.session_state.transcript_status = result.get("status_type") or st.session_state.get("transcript_status", "")
+    st.session_state.transcript_complete = bool(result.get("complete"))
+    st.session_state.video_trailing_question = result.get("trailing_question", "")
+    added = append_video_turns(result.get("turns", []))
+    persist_transcript_snapshot("finalized" if result.get("complete") else "in_progress")
+    return {**result, "added": added}
+
+
+def sync_webhook_transcript():
+    """Fetch one poll of the external call_ended transcript store (fallback source)."""
+    engine = st.session_state.get("engine")
+    groq = getattr(engine, "groq", None)
+    result = load_call_ended_transcript(
+        st.session_state.get("video_session_id", ""),
+        st.session_state.get("video_call_id", ""),
+        groq=groq,
+    )
+    if not result.get("ready"):
+        return result
+    fingerprint = result.get("event_id") or hashlib.sha256(
+        json.dumps(result.get("turns", []), sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    added = 0
+    if fingerprint != st.session_state.get("video_last_event_fingerprint"):
+        added = append_video_turns(result["turns"])
+        st.session_state.video_last_event_fingerprint = fingerprint
+    st.session_state.transcript_source = "webhook_api"
+    st.session_state.transcript_complete = True
+    st.session_state.transcript_status = "completed"
+    if not st.session_state.get("video_messages"):
+        _, derived = video_turns_to_conversation(result["turns"])
+        st.session_state.video_messages = derived
+    persist_transcript_snapshot("finalized")
+    return {**result, "added": added}
+
+
+def finalize_video_transcript():
+    """Verify completeness, persist the terminal transcript snapshot, and set
+    the partial-session flag used by scoring."""
+    turns = st.session_state.get("video_turns", [])
+    source = st.session_state.get("transcript_source", "")
+    complete = bool(st.session_state.get("transcript_complete")) or source == "webhook_api"
+    trailing = st.session_state.get("video_trailing_question", "")
+    partial = bool(
+        not complete
+        or trailing
+        or len(turns) < st.session_state.get("question_count", 1)
+    )
+    st.session_state.partial_session = partial
+    persist_transcript_snapshot("finalized" if complete and not trailing else "incomplete")
+    return {
+        "complete": complete,
+        "partial": partial,
+        "turns": len(turns),
+        "trailing_question": trailing,
+        "source": source,
+    }
 
 
 def sync_browser_speech_result(result):
@@ -163,50 +305,100 @@ def finalize_speech_answers():
         text = " ".join(str(answer.get("text", "")).split())
         if not text or answer.get("added_to_turns"):
             continue
-        turns.append({
+        turn = {
             "question": "[Candidate answer captured by browser speech recognition; avatar prompt was not available to Streamlit]",
             "answer": text,
-        })
+            "source": "browser_stt",
+        }
+        if answer.get("captured_at"):
+            turn["answer_at"] = answer["captured_at"]
+        turns.append(turn)
         answer["added_to_turns"] = True
-    return append_video_turns(turns) if turns else 0
+    if not turns:
+        return 0
+    st.session_state.transcript_source = "browser_stt"
+    added = append_video_turns(turns)
+    if added:
+        persist_transcript_snapshot("incomplete")
+    return added
 
 
 @st.fragment(run_every="5s")
-def poll_video_call_ended_transcript():
+def poll_video_transcripts():
+    """Automatic transcript sync, in priority order:
+
+    1. Native Beyond Presence conversation API (speaker-identified messages).
+    2. External call_ended webhook transcript store (if configured).
+    Browser speech capture is only a fallback and is rendered separately.
+    """
     if st.session_state.get("mode") != "Video Avatar":
         return
+    end_requested = bool(st.session_state.get("video_end_requested"))
+
+    if bey_native_configured():
+        try:
+            result = sync_bey_transcript()
+        except Exception as exc:
+            st.caption(f"Beyond Presence transcript check failed: {diagnostic_error(exc)}")
+            result = None
+        if result is not None and result.get("conversation_id"):
+            # This session owns a conversation: it is the authoritative source.
+            added = bool(result.get("added"))
+            if added:
+                st.success(f"Beyond Presence transcript synced: {len(st.session_state.video_turns)} turns captured.")
+            elif st.session_state.get("video_turns"):
+                state_label = "call completed" if result.get("complete") else "in progress"
+                st.caption(f"Beyond Presence transcript · {len(st.session_state.video_turns)} turns captured · {state_label}.")
+            else:
+                st.caption(result.get("error") or "Waiting for the first Beyond Presence messages.")
+            if end_requested and result.get("complete"):
+                if st.session_state.get("video_turns"):
+                    finalize_video_transcript()
+                else:
+                    st.session_state.unverified_session = True
+                    st.session_state.partial_session = True
+                st.session_state.phase = "scoring"
+                st.rerun()
+            if added:
+                # This poller is a fragment, so a fragment-only rerun would leave
+                # the captured-turns metric and transcript list stale. Rerun the
+                # whole app so every part of the interview page shows the new turns.
+                st.rerun()
+            return
+        if result is not None and result.get("error") and not st.session_state.get("video_turns"):
+            st.caption(result["error"])
+
     api_url = os.getenv("BEYOND_PRESENCE_TRANSCRIPT_API_URL", "").strip()
-    if not api_url:
-        st.caption("Automatic transcript sync is not configured. Enable browser speech capture below or switch to Text Mode.")
-        return
-    try:
-        engine = st.session_state.get("engine")
-        groq = getattr(engine, "groq", None)
-        result = load_call_ended_transcript(
-            st.session_state.get("video_session_id", ""),
-            st.session_state.get("video_call_id", ""),
-            groq=groq,
-        )
-    except Exception as exc:
-        st.caption(f"Transcript sync check failed: {diagnostic_error(exc)}")
-        return
-    if not result.get("ready"):
-        st.caption(result.get("error") or "Waiting for a stored call_ended transcript.")
-        return
-    fingerprint = result.get("event_id") or hashlib.sha256(
-        json.dumps(result.get("turns", []), sort_keys=True).encode("utf-8")
-    ).hexdigest()
-    if fingerprint != st.session_state.get("video_last_event_fingerprint"):
-        added = append_video_turns(result["turns"])
-        st.session_state.video_last_event_fingerprint = fingerprint
+    if api_url:
+        try:
+            result = sync_webhook_transcript()
+        except Exception as exc:
+            st.caption(f"Transcript sync check failed: {diagnostic_error(exc)}")
+            return
+        if not result.get("ready"):
+            st.caption(result.get("error") or "Waiting for a stored call_ended transcript.")
+            return
+        added = bool(result.get("added"))
         if added:
             st.success(f"Webhook transcript synced: {len(st.session_state.video_turns)} turns captured.")
-        if st.session_state.get("video_end_requested") and st.session_state.get("video_turns"):
-            st.session_state.partial_session = len(st.session_state.video_turns) < st.session_state.question_count
+        else:
+            st.caption(f"Webhook transcript synced · {len(st.session_state.video_turns)} turns captured.")
+        if end_requested and st.session_state.get("video_turns"):
+            finalize_video_transcript()
             st.session_state.phase = "scoring"
             st.rerun()
-    else:
-        st.caption(f"Webhook transcript synced · {len(st.session_state.video_turns)} turns captured.")
+        if added:
+            # Refresh the rest of the page (metric, progress, turn list) after
+            # a fragment-only poll discovered new turns.
+            st.rerun()
+        return
+
+    if not bey_native_configured():
+        st.caption("Automatic transcript sync is not configured. Browser speech capture below starts automatically, or switch to Text Mode.")
+
+
+# Backwards-compatible alias (older name for the webhook-only poller).
+poll_video_call_ended_transcript = poll_video_transcripts
 
 # Only explicit landing action links are handled; all other query parameters are cleared.
 landing_action = st.query_params.get("mf_action", "")
@@ -260,6 +452,9 @@ def begin_demo():
         "video_last_stt_capture_id": "", "video_stt_status": "idle",
         "video_stt_error": "", "video_answers": [], "listening_active": False,
         "video_stop_pending": False,
+        "video_session_started_at": "", "bey_conversation_id": "",
+        "transcript_source": "", "video_messages": [], "transcript_status": "idle",
+        "transcript_complete": False, "video_trailing_question": "", "force_browser_stt": False,
         "unverified_session": False, "report": None, "report_saved": False,
     })
     st.rerun()
@@ -296,6 +491,9 @@ def start_interview(name, role, description, resume_text, mode, question_count):
             "video_last_stt_capture_id": "", "video_stt_status": "idle",
             "video_stt_error": "", "video_answers": [], "listening_active": False,
             "video_stop_pending": False,
+            "video_session_started_at": "", "bey_conversation_id": "",
+            "transcript_source": "", "video_messages": [], "transcript_status": "idle",
+            "transcript_complete": False, "video_trailing_question": "", "force_browser_stt": False,
             "unverified_session": False, "report_saved": False,
         })
         st.rerun()
@@ -354,7 +552,7 @@ def render_landing_content():
     st.markdown(f'''<header class="mf-nav">
       <a class="mf-nav-brand" href="#top"><span class="mark">M</span><span>MockFrame</span></a>
       <nav class="mf-nav-links" aria-label="Main navigation"><a href="#flow">Flow</a><a href="#modes">Modes</a><a href="#scoring">Scoring</a><a href="#auth-demo">Auth &amp; Demo</a><a href="#stack">Stack</a></nav>
-            <div class="mf-nav-actions"><a class="mf-action mf-action-secondary" href="?mf_action=login">Login</a><a class="mf-action mf-action-primary" href="?mf_action=demo">Try Free Demo</a><a class="mf-action mf-action-primary" href="?mf_action=start">Start Free Interview</a></div>
+            <div class="mf-nav-actions"><a class="mf-action mf-action-secondary" href="?mf_action=login">Login</a><a class="mf-action mf-action-secondary" href="?mf_action=demo">Try Free Demo</a><a class="mf-action mf-action-primary" href="?mf_action=start">Start Free Interview</a></div>
     </header>''', unsafe_allow_html=True)
 
     hero_left, hero_right = st.columns([1, 1], gap="large")
@@ -365,13 +563,13 @@ def render_landing_content():
         st.markdown('<p class="stack-note"><b>One Python server.</b> Streamlit hosts the whole experience, Groq provides free-tier LLM inference, and Beyond Presence adds the optional video-avatar layer.</p>', unsafe_allow_html=True)
         st.markdown('''<div class="mf-hero-actions"><a class="mf-action mf-action-primary" href="?mf_action=start">Start Free Interview</a><a class="mf-action mf-action-secondary" href="?mf_action=demo">Explore the demo</a></div>''', unsafe_allow_html=True)
     with hero_right:
-        st.markdown('<div class="preview-shell"><div class="preview-top"><span class="preview-label">INTERVIEW PREVIEW</span><span class="live-dot"></span><span class="preview-live">PRACTICE SESSION</span></div>', unsafe_allow_html=True)
-        preview_mode = st.radio("Preview mode", ["Text", "Video Avatar"], horizontal=True, label_visibility="collapsed", key="preview_mode")
-        if preview_mode == "Text":
-            st.markdown('<div class="preview-question">“Walk me through the design choices behind your Order Platform and one trade-off you would revisit.”</div><div class="preview-response"><span class="speaker">CANDIDATE</span><br>“We used idempotency keys to make retries safe...”</div>', unsafe_allow_html=True)
-        else:
-            st.markdown('<div class="avatar-preview"><div class="avatar-orbit">BP</div><div><b>Beyond Presence</b><p>Video avatar connection is configured per deployment. Text mode stays ready as a fallback.</p></div></div><div class="preview-question">“Tell me about a project where reliability mattered more than raw speed.”</div>', unsafe_allow_html=True)
-        st.markdown('</div>', unsafe_allow_html=True)
+        with st.container(key="mf-preview-card"):
+            st.markdown('<div class="preview-top"><span class="preview-label">INTERVIEW PREVIEW</span><span class="live-dot"></span><span class="preview-live">PRACTICE SESSION</span></div>', unsafe_allow_html=True)
+            preview_mode = st.radio("Preview mode", ["Text", "Video Avatar"], horizontal=True, label_visibility="collapsed", key="preview_mode")
+            if preview_mode == "Text":
+                st.markdown('<div class="preview-question">“Walk me through the design choices behind your Order Platform and one trade-off you would revisit.”</div><div class="preview-response"><span class="speaker">CANDIDATE</span><br>“We used idempotency keys to make retries safe...”</div>', unsafe_allow_html=True)
+            else:
+                st.markdown('<div class="avatar-preview"><div class="avatar-orbit">BP</div><div><b>Beyond Presence</b><p>Video avatar connection is configured per deployment. Text mode stays ready as a fallback.</p></div></div><div class="preview-question">“Tell me about a project where reliability mattered more than raw speed.”</div>', unsafe_allow_html=True)
 
     st.markdown('<section class="section-band" id="flow"><p class="eyebrow">FROM RESUME TO REHEARSAL</p><h2 class="section-title">Five steps. One focused practice session.</h2></section>', unsafe_allow_html=True)
     flow = [
@@ -498,16 +696,60 @@ def render_setup():
         if st.button("Start interview", type="primary", use_container_width=True):
             start_interview(name, role, description, extracted, "Video Avatar" if mode.startswith("Video") else "Text", question_count)
     with right:
-        st.markdown('<div class="preview-shell"><span class="preview-label">EXTRACTED RESUME PREVIEW</span>', unsafe_allow_html=True)
-        if extracted:
-            st.caption(f"{len(extracted):,} characters extracted. Resume text is kept in session memory and not saved as a file.")
-            st.text_area("Resume text", value=extracted[:6000], height=320, disabled=True, label_visibility="collapsed")
-        else:
-            st.info("Upload a PDF or DOCX to preview extracted text before starting.")
-        st.markdown('</div>', unsafe_allow_html=True)
+        with st.container(key="mf-resume-preview"):
+            st.markdown('<span class="preview-label">EXTRACTED RESUME PREVIEW</span>', unsafe_allow_html=True)
+            if extracted:
+                st.caption(f"{len(extracted):,} characters extracted. Resume text is kept in session memory and not saved as a file.")
+                st.text_area("Resume text", value=extracted[:6000], height=320, disabled=True, label_visibility="collapsed")
+            else:
+                st.info("Upload a PDF or DOCX to preview extracted text before starting.")
     if st.button("Return to landing"):
         st.session_state.phase = "landing"
         st.rerun()
+
+
+def video_status_badge():
+    if st.session_state.get("transcript_complete"):
+        return "Transcript complete", "done"
+    if st.session_state.get("video_turns"):
+        return "Syncing live", "live"
+    if not automatic_transcript_configured():
+        return "Browser speech fallback", "waiting"
+    return "Waiting for first turn", "waiting"
+
+
+def transcript_source_label():
+    return {
+        "bey_native": "Beyond Presence",
+        "webhook_api": "Webhook",
+        "browser_stt": "Browser speech",
+        "text": "Text",
+    }.get(st.session_state.get("transcript_source", ""), "Auto-sync")
+
+
+def render_turn_cards(turns):
+    if not turns:
+        st.markdown(
+            '<div class="transcript-empty"><b>No answers captured yet</b>'
+            '<p>Conversation turns sync automatically from Beyond Presence as the interview runs. '
+            'Full questions and answers will appear here within a few seconds.</p></div>',
+            unsafe_allow_html=True,
+        )
+        return
+    cards = []
+    for index, turn in enumerate(turns, start=1):
+        question = html.escape(str(turn.get("question", "")))
+        answer = html.escape(str(turn.get("answer", "")))
+        source = html.escape(str(turn.get("source", "")).replace("_", " "))
+        source_badge = f'<span class="turn-source">{source}</span>' if source else ""
+        cards.append(
+            '<article class="turn-card">'
+            f'<div class="turn-head"><span class="turn-index">TURN {index:02d}</span>{source_badge}</div>'
+            f'<div class="turn-row"><span class="turn-speaker interviewer">Interviewer</span><p>{question}</p></div>'
+            f'<div class="turn-row answer"><span class="turn-speaker candidate">Candidate</span><p>{answer}</p></div>'
+            '</article>'
+        )
+    st.markdown('<div class="transcript-list">' + "".join(cards) + "</div>", unsafe_allow_html=True)
 
 
 def render_interview():
@@ -531,51 +773,87 @@ def render_interview():
                     st.code(st.session_state.demo_ai_error)
     if st.session_state.mode == "Video Avatar":
         embed_url, status = avatar_configuration()
-        st.subheader("Video Avatar · Beyond Presence")
-        st.caption(status)
-        if embed_url:
-            safe_url = html.escape(add_session_correlation(embed_url, st.session_state.video_session_id), quote=True)
-            components.html(
-                f'<iframe src="{safe_url}" title="Beyond Presence interview avatar" '
-                'allow="camera; microphone; autoplay; encrypted-media" '
-                'width="100%" height="500" style="border:0;background:#F5F5F4"></iframe>',
-                height=510,
-                scrolling=False,
+        status_label, status_class = video_status_badge()
+        stage_head_left, stage_head_right = st.columns([.72, .28], gap="large")
+        with stage_head_left:
+            st.markdown('<p class="eyebrow">LIVE INTERVIEW ROOM</p>', unsafe_allow_html=True)
+            st.markdown('<h2 class="section-title compact">Video Avatar · Beyond Presence</h2>', unsafe_allow_html=True)
+        with stage_head_right:
+            st.markdown(
+                f'<div class="status-pill {status_class}"><span class="status-dot {status_class}"></span>'
+                f'{html.escape(status_label)}</div>',
+                unsafe_allow_html=True,
             )
-        else:
-            st.warning("Beyond Presence is not configured for this deployment. Your resume context is intact; continue in Text mode.")
-        st.caption(f"Video session ID: {st.session_state.video_session_id}")
-        st.text_input("Beyond Presence call ID (optional)", key="video_call_id")
-        st.markdown("#### Automatic transcript capture")
-        poll_video_call_ended_transcript()
-        st.caption("Browser speech recognition captures your answers only; the avatar's cross-origin conversation drawer is not read by this app.")
-        speech_result = speech_capture_component(
-            key="video_browser_speech_capture",
-            session_id=st.session_state.video_session_id,
-            listening_active=st.session_state.listening_active,
-            video_answers=st.session_state.video_answers,
-            default=None,
-        )
-        sync_browser_speech_result(speech_result)
+        with st.container(key="video-stage"):
+            if embed_url:
+                safe_url = html.escape(add_session_correlation(embed_url, st.session_state.video_session_id), quote=True)
+                components.html(
+                    f'<iframe src="{safe_url}" title="Beyond Presence interview avatar" '
+                    'allow="camera; microphone; autoplay; encrypted-media" '
+                    'width="100%" height="500" style="border:0;background:#F5F5F4"></iframe>',
+                    height=510,
+                    scrolling=False,
+                )
+            else:
+                st.warning("Beyond Presence is not configured for this deployment. Your resume context is intact; continue in Text mode.")
+            if embed_url and not st.session_state.get("video_session_started_at"):
+                st.session_state.video_session_started_at = _now_iso()
+            st.caption(status)
+        with st.expander("Session & connection details"):
+            st.caption(f"Video session ID: {st.session_state.video_session_id}")
+            st.text_input(
+                "Beyond Presence conversation / call ID (optional — auto-detection runs when left blank)",
+                key="video_call_id",
+            )
+        st.markdown('<p class="eyebrow transcript-eyebrow">AUTOMATIC TRANSCRIPT CAPTURE</p>', unsafe_allow_html=True)
+        auto_transcript = automatic_transcript_configured()
+        use_browser_stt = st.session_state.get("force_browser_stt") or not auto_transcript
+        if auto_transcript and not st.session_state.get("force_browser_stt"):
+            st.caption(
+                "Your answers and the interviewer's questions are captured automatically from the "
+                "Beyond Presence conversation — no separate listening step. When you finish speaking, "
+                "end the call in the avatar, then press End & Score Interview."
+            )
+        elif not auto_transcript:
+            st.caption(
+                "No automatic transcript source is configured for this deployment, so browser speech "
+                "capture starts automatically (allow microphone access when prompted). Pause briefly "
+                "between answers; each answer is saved automatically. No start/stop clicks are needed."
+            )
+        with st.container(key="video-sync-panel"):
+            poll_video_transcripts()
+        speech_result = None
+        if use_browser_stt:
+            speech_result = speech_capture_component(
+                key="video_browser_speech_capture",
+                session_id=st.session_state.video_session_id,
+                listening_active=st.session_state.listening_active,
+                video_answers=st.session_state.video_answers,
+                auto_listen=not st.session_state.get("video_end_requested", False),
+                segment_silence_ms=5000,
+                default=None,
+            )
+            sync_browser_speech_result(speech_result)
         if speech_result and speech_result.get("status") in {"captured", "stopped", "error"}:
             if speech_result.get("status") == "captured":
                 st.session_state.video_last_stt_capture_id = speech_result.get("capture_id", "")
-                st.session_state.video_capture_notice = "Candidate speech buffered. The Beyond Presence question is unavailable unless its transcript arrives through the webhook."
+                st.session_state.video_capture_notice = "Answer captured automatically. The Beyond Presence question text is unavailable from browser capture; automatic conversation sync supplies it when configured."
             if st.session_state.get("video_end_requested"):
                 finalize_speech_answers()
                 if st.session_state.video_turns:
-                    st.session_state.partial_session = len(st.session_state.video_turns) < st.session_state.question_count
+                    finalize_video_transcript()
                     st.session_state.phase = "scoring"
             st.rerun()
-        if st.session_state.get("video_stt_status") == "unsupported":
-            st.caption("This browser does not support Web Speech API. Automatic capture requires the configured webhook transcript service or switching to Text Mode.")
-        elif st.session_state.get("video_stt_error"):
-            st.error(f"Speech recognition error: {st.session_state.video_stt_error}.")
-        elif st.session_state.listening_active:
-            st.success("Microphone capture is active. It will reconnect after short browser recognition sessions.")
-        for answer in st.session_state.video_answers:
-            if answer.get("text"):
-                st.caption("Speech buffer: " + answer["text"])
+        if use_browser_stt:
+            if st.session_state.get("video_stt_status") == "unsupported":
+                st.caption("This browser does not support Web Speech API. Automatic capture requires the Beyond Presence conversation API / transcript service or switching to Text Mode.")
+            elif st.session_state.get("video_stt_error"):
+                st.error(f"Speech recognition error: {st.session_state.video_stt_error}.")
+            elif st.session_state.listening_active:
+                st.success("Automatic microphone capture is active. Pause between answers to save each one.")
+            for answer in st.session_state.video_answers:
+                if answer.get("text"):
+                    st.caption("Speech buffer: " + answer["text"])
         if st.session_state.get("video_turns"):
             st.caption(f"Captured: {len(st.session_state.video_turns)} turns · planned: {st.session_state.question_count}")
             if st.session_state.get("video_capture_notice"):
@@ -583,15 +861,17 @@ def render_interview():
         if st.session_state.get("video_end_requested") and st.session_state.get("video_stop_pending"):
             st.info("Stopping microphone capture and saving the last buffered answer...")
         if st.session_state.get("video_end_requested") and not st.session_state.get("video_turns") and not st.session_state.get("video_stop_pending"):
-            transcript_api_configured = bool(os.getenv("BEYOND_PRESENCE_TRANSCRIPT_API_URL", "").strip())
-            if transcript_api_configured:
+            if bey_native_configured():
+                st.info("No conversation turns have been retrieved yet. If the call is still open, end it inside the avatar and this page will sync the completed transcript automatically — or use a fallback below.")
+            elif os.getenv("BEYOND_PRESENCE_TRANSCRIPT_API_URL", "").strip():
                 st.info("No turns have reached Streamlit yet. The app is polling the configured HTTPS transcript store; use the unverified estimate or continue in Text Mode.")
             else:
-                st.info("No transcript source is configured or no answers were captured. The iframe keeps its conversation private from Streamlit; use the unverified resume/role estimate or continue in Text Mode.")
-            fallback_actions = st.columns(2)
+                st.info("No transcript source is configured or no answers were captured; use the unverified resume/role estimate or continue in Text Mode.")
+            fallback_actions = st.columns(3 if auto_transcript and not st.session_state.get("force_browser_stt") else 2)
             if fallback_actions[0].button("Score from Resume & Role (Unverified)", key="video_unverified_score", type="primary", use_container_width=True):
                 st.session_state.unverified_session = True
                 st.session_state.partial_session = True
+                persist_transcript_snapshot("incomplete")
                 st.session_state.phase = "scoring"
                 st.rerun()
             if fallback_actions[1].button("Continue in Text Mode", key="video_no_capture_text", use_container_width=True):
@@ -601,65 +881,108 @@ def render_interview():
                     st.session_state.mode = "Text"
                 st.session_state.video_end_requested = False
                 st.rerun()
-        video_actions = st.columns(2)
-        with video_actions[0]:
-            if st.button("End & Score Interview", key="video_end_score", type="primary", use_container_width=True):
-                was_listening = st.session_state.listening_active
-                st.session_state.listening_active = False
-                st.session_state.video_end_requested = True
-                if st.session_state.get("video_turns"):
-                    st.session_state.partial_session = len(st.session_state.video_turns) < st.session_state.question_count
-                    st.session_state.phase = "scoring"
-                elif was_listening:
-                    st.session_state.video_stop_pending = True
-                elif not was_listening and finalize_speech_answers():
-                    st.session_state.partial_session = len(st.session_state.video_turns) < st.session_state.question_count
-                    st.session_state.phase = "scoring"
-                elif os.getenv("BEYOND_PRESENCE_TRANSCRIPT_API_URL", "").strip():
-                    st.info("Waiting for the configured call_ended transcript. This page will sync it automatically.")
-                else:
-                    st.session_state.video_end_requested = True
+            if len(fallback_actions) > 2 and fallback_actions[2].button("Use Automatic Browser Capture", key="video_force_browser_stt", use_container_width=True):
+                st.session_state.force_browser_stt = True
+                st.session_state.video_end_requested = False
                 st.rerun()
-        with video_actions[1]:
-            if st.button("Continue in Text Mode", key="video_continue_text", use_container_width=True):
-                if demo:
-                    st.session_state.demo_force_text_mode = True
-                else:
-                    st.session_state.mode = "Text"
-                st.rerun()
+        with st.container(key="video-action-bar"):
+            video_actions = st.columns(2)
+            with video_actions[0]:
+                end_clicked = st.button("End & Score Interview", key="video_end_score", type="primary", use_container_width=True)
+            with video_actions[1]:
+                text_clicked = st.button("Continue in Text Mode", key="video_continue_text", use_container_width=True)
+        if end_clicked:
+            # Completion workflow: finalize -> retrieve all messages ->
+            # verify completeness -> store transcript -> score -> report.
+            was_listening = st.session_state.listening_active
+            st.session_state.listening_active = False
+            st.session_state.video_end_requested = True
+            with st.spinner("Finalizing the interview and retrieving the transcript..."):
+                if bey_native_configured() and not st.session_state.get("force_browser_stt"):
+                    try:
+                        sync_bey_transcript()
+                    except Exception as exc:
+                        logger.exception("Final Beyond Presence transcript retrieval failed")
+                        st.session_state.interview_errors.append(
+                            f"Final transcript retrieval failed: {diagnostic_error(exc)}"
+                        )
+                elif os.getenv("BEYOND_PRESENCE_TRANSCRIPT_API_URL", "").strip() and not st.session_state.get("force_browser_stt"):
+                    try:
+                        sync_webhook_transcript()
+                    except Exception as exc:
+                        logger.exception("Final webhook transcript retrieval failed")
+                        st.session_state.interview_errors.append(
+                            f"Final transcript retrieval failed: {diagnostic_error(exc)}"
+                        )
+                elif not was_listening:
+                    finalize_speech_answers()
+            if st.session_state.get("video_turns"):
+                finalize_video_transcript()
+                st.session_state.phase = "scoring"
+            elif was_listening and use_browser_stt:
+                st.session_state.video_stop_pending = True
+            elif bey_native_configured() and not st.session_state.get("video_turns"):
+                if st.session_state.get("transcript_complete"):
+                    st.session_state.unverified_session = True
+                    st.session_state.partial_session = True
+                    persist_transcript_snapshot("incomplete")
+                    st.session_state.phase = "scoring"
+                # Otherwise stay here: the poller syncs the completed call
+                # automatically, and fallback actions are shown above.
+            st.rerun()
+        if text_clicked:
+            if demo:
+                st.session_state.demo_force_text_mode = True
+            else:
+                st.session_state.mode = "Text"
+            st.rerun()
 
     left, right = st.columns([.72, .28], gap="large")
     with right:
         if st.session_state.mode == "Video Avatar":
             parsed_count = len(st.session_state.get("video_turns", []))
-            st.metric("Captured turns", parsed_count)
-            st.caption(f"Planned questions: {st.session_state.question_count}")
-            if parsed_count:
-                st.progress(min(parsed_count / st.session_state.question_count, 1.0))
+            planned_questions = max(st.session_state.question_count, 1)
+            progress_pct = min(parsed_count / planned_questions, 1.0) * 100
+            status_label, status_class = video_status_badge()
+            role_label = html.escape(str(st.session_state.target_role))
+            source_label = html.escape(transcript_source_label())
+            st.markdown(
+                '<div class="video-summary">'
+                '<div class="video-summary-head"><span>SESSION SUMMARY</span>'
+                f'<span class="summary-state"><span class="status-dot {status_class}"></span>{html.escape(status_label.upper())}</span></div>'
+                f'<div class="summary-stat"><b>{parsed_count}</b><span>of {planned_questions} planned questions captured</span></div>'
+                f'<div class="score-track"><i style="width:{progress_pct:.0f}%"></i></div>'
+                '<div class="summary-meta">'
+                f'<div><span>ROLE</span><b>{role_label}</b></div>'
+                f'<div><span>TRANSCRIPT SOURCE</span><b>{source_label}</b></div>'
+                '</div></div>',
+                unsafe_allow_html=True,
+            )
         else:
             answered_count = st.session_state.get("answered_count", st.session_state.q_index)
             total_questions = st.session_state.get("total_questions", st.session_state.question_count)
             current_question = min(answered_count + 1, total_questions)
             st.metric("Question", f"{current_question} / {total_questions}")
             st.progress(min(answered_count / total_questions, 1.0))
-        st.write(f"**Role:** {st.session_state.target_role}")
+            st.write(f"**Role:** {st.session_state.target_role}")
         with st.expander("Resume insights"):
             analysis = st.session_state.resume_analysis
             st.write("**Skills:** " + ", ".join(analysis.get("skills", [])))
             st.write("**Experience:** " + str(analysis.get("years_of_experience", "Not specified")))
             st.write("**Projects:** " + ", ".join(analysis.get("projects", [])))
     with left:
-        st.markdown('<h2 class="section-title compact">Interview</h2>', unsafe_allow_html=True)
         if st.session_state.mode == "Video Avatar":
-            st.markdown("**Captured video turns**")
-            if st.session_state.get("video_turns"):
-                for index, turn in enumerate(st.session_state.video_turns, start=1):
-                    with st.expander(f"Turn {index}: {turn['question']}", expanded=index == len(st.session_state.video_turns)):
-                        st.write("**Candidate answer**")
-                        st.write(turn["answer"])
-            else:
-                st.info("No answers have been captured yet. Start browser speech capture or configure the call-ended transcript service.")
+            captured_turns = st.session_state.get("video_turns", [])
+            planned_questions = max(st.session_state.question_count, 1)
+            st.markdown(
+                '<div class="transcript-head"><div><p class="eyebrow">CAPTURED VIDEO TURNS</p>'
+                '<h2 class="section-title compact">Interview transcript</h2></div>'
+                f'<span class="transcript-count">{len(captured_turns)} / {planned_questions}</span></div>',
+                unsafe_allow_html=True,
+            )
+            render_turn_cards(captured_turns)
         else:
+            st.markdown('<h2 class="section-title compact">Interview</h2>', unsafe_allow_html=True)
             for message in st.session_state.messages:
                 with st.chat_message(message["role"]):
                     st.write(message["content"])
@@ -696,6 +1019,9 @@ def render_interview():
             st.session_state.q_index += 1
             st.session_state.answered_count = st.session_state.q_index
             st.session_state.transcript.append({"role": "candidate", "content": answer})
+            if not st.session_state.get("transcript_source"):
+                st.session_state.transcript_source = "text"
+            persist_transcript_snapshot("in_progress")
             if demo and not st.session_state.demo_ai_enabled:
                 st.session_state.answer_notes.append({
                     "score": 75,
@@ -717,6 +1043,7 @@ def render_interview():
                     st.session_state.answer_fallback_notice = True
             if st.session_state.answered_count >= total_questions:
                 st.session_state.partial_session = False
+                persist_transcript_snapshot("finalized")
                 st.session_state.phase = "scoring"
                 st.rerun()
             if demo and not st.session_state.demo_ai_enabled:
@@ -860,6 +1187,7 @@ def render_report():
                 report,
                 st.session_state.transcript,
                 st.session_state.authenticated_user,
+                session_id=st.session_state.get("video_session_id") or None,
             )
             st.session_state.report_saved = True
         except Exception as exc:
@@ -940,7 +1268,7 @@ def render_report():
     downloads[1].download_button("Download Report (JSON)", __import__("json").dumps(report, indent=2), "interview_report.json", "application/json", use_container_width=True)
     if st.session_state.authenticated_user and not st.session_state.get("report_saved"):
         if st.button("Save to User History", type="primary"):
-            save_interview(st.session_state.candidate_name, st.session_state.target_role, st.session_state.mode, report, st.session_state.transcript, st.session_state.authenticated_user)
+            save_interview(st.session_state.candidate_name, st.session_state.target_role, st.session_state.mode, report, st.session_state.transcript, st.session_state.authenticated_user, session_id=st.session_state.get("video_session_id") or None)
             st.session_state.report_saved = True
             st.success("Scorecard saved to your user history.")
     elif st.session_state.get("report_saved"):

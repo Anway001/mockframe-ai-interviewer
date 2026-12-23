@@ -22,10 +22,13 @@ def video_turns_to_conversation(turns):
             {"role": "assistant", "content": question},
             {"role": "user", "content": answer},
         ])
-        transcript.extend([
-            {"role": "interviewer", "content": question},
-            {"role": "candidate", "content": answer},
-        ])
+        interviewer_entry = {"role": "interviewer", "content": question}
+        if turn.get("question_at"):
+            interviewer_entry["sent_at"] = turn["question_at"]
+        candidate_entry = {"role": "candidate", "content": answer}
+        if turn.get("answer_at"):
+            candidate_entry["sent_at"] = turn["answer_at"]
+        transcript.extend([interviewer_entry, candidate_entry])
     return messages, transcript
 
 

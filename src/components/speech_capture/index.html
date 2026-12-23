@@ -15,9 +15,9 @@
   </style>
 </head>
 <body>
-  <div class="row">
+  <div class="row" id="controls">
     <button id="start" class="primary" type="button">Start answer capture</button>
-    <button id="stop" type="button" disabled>Stop & save answer</button>
+    <button id="stop" type="button" disabled>Stop &amp; save answer</button>
     <span id="status" role="status">Microphone capture is off.</span>
   </div>
   <p id="preview"></p>
@@ -25,6 +25,7 @@
     (() => {
       const startButton = document.getElementById("start");
       const stopButton = document.getElementById("stop");
+      const controls = document.getElementById("controls");
       const status = document.getElementById("status");
       const preview = document.getElementById("preview");
       const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -32,12 +33,19 @@
       let captureId = "";
       let finalText = "";
       let interimText = "";
+      let capturedAt = "";
       let listeningActive = false;
       let recognitionRunning = false;
       let restartTimer = null;
       let restartScheduled = false;
       let lastRenderedListeningActive = false;
+      let lastSpeechAt = 0;
+      let autoStopped = false;
+      let autoListen = false;
+      let segmentSilenceMs = 5000;
       let fatalError = "";
+
+      const newCaptureId = () => `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
       const post = (type, extra = {}) => window.parent.postMessage({
         isStreamlitMessage: true,
@@ -52,6 +60,7 @@
           final_text: finalText,
           interim_text: interimText,
           answer: [finalText, interimText].filter(Boolean).join(" ").trim(),
+          captured_at: capturedAt,
           error
         }
       });
@@ -59,6 +68,20 @@
       const setButtons = () => {
         startButton.disabled = listeningActive || !SpeechRecognition;
         stopButton.disabled = !listeningActive;
+      };
+
+      // Word-boundary flush for auto mode: after a pause in speech, the current
+      // buffer is one completed answer. Rotate to a fresh capture_id and keep
+      // listening, so Streamlit stores each answer as its own turn.
+      const flushSegment = () => {
+        if (!finalText.trim()) return;
+        capturedAt = new Date().toISOString();
+        sendValue("captured");
+        captureId = newCaptureId();
+        finalText = "";
+        interimText = "";
+        preview.textContent = "";
+        status.textContent = "Answer captured. Listening for your next answer.";
       };
 
       const beginRecognition = () => {
@@ -76,15 +99,18 @@
           };
           recognition.onresult = (event) => {
             interimText = "";
+            let heardAnything = false;
             for (let index = event.resultIndex; index < event.results.length; index += 1) {
               const phrase = event.results[index][0].transcript.trim();
               if (!phrase) continue;
+              heardAnything = true;
               if (event.results[index].isFinal) {
                 finalText = `${finalText}${finalText ? " " : ""}${phrase}`.trim();
               } else {
                 interimText = `${interimText}${interimText ? " " : ""}${phrase}`.trim();
               }
             }
+            if (heardAnything) lastSpeechAt = Date.now();
             preview.textContent = [finalText, interimText].filter(Boolean).join(" ");
             sendValue("listening");
           };
@@ -123,6 +149,7 @@
               status.textContent = `Speech recognition error: ${fatalError}.`;
               sendValue("error", fatalError);
             } else if (finalText || interimText) {
+              capturedAt = new Date().toISOString();
               status.textContent = "Answer captured.";
               sendValue("captured");
             } else {
@@ -144,24 +171,28 @@
         }
       };
 
+      const startCapture = () => {
+        if (!SpeechRecognition) return;
+        captureId = newCaptureId();
+        finalText = "";
+        interimText = "";
+        capturedAt = "";
+        fatalError = "";
+        lastSpeechAt = Date.now();
+        listeningActive = true;
+        preview.textContent = "";
+        setButtons();
+        sendValue("recording");
+        beginRecognition();
+      };
+
       if (!SpeechRecognition) {
         status.textContent = "Speech recognition is not supported by this browser.";
         startButton.disabled = true;
         sendValue("unsupported");
       }
 
-      startButton.addEventListener("click", () => {
-        if (!SpeechRecognition) return;
-        captureId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-        finalText = "";
-        interimText = "";
-        fatalError = "";
-        listeningActive = true;
-        preview.textContent = "";
-        setButtons();
-        sendValue("recording");
-        beginRecognition();
-      });
+      startButton.addEventListener("click", startCapture);
 
       stopButton.addEventListener("click", () => {
         listeningActive = false;
@@ -172,8 +203,18 @@
         setButtons();
         sendValue("stopping");
         if (recognition && recognitionRunning) recognition.stop();
-        else sendValue(finalText || interimText ? "captured" : "stopped");
+        else {
+          if (finalText || interimText) capturedAt = new Date().toISOString();
+          sendValue(finalText || interimText ? "captured" : "stopped");
+        }
       });
+
+      // Silence segmentation (auto mode only): flush the buffered answer after
+      // segmentSilenceMs without speech, then keep listening for the next one.
+      setInterval(() => {
+        if (!autoListen || !listeningActive || !finalText.trim()) return;
+        if (Date.now() - lastSpeechAt >= segmentSilenceMs) flushSegment();
+      }, 1000);
 
       window.addEventListener("message", (event) => {
         const message = event.data || {};
@@ -182,6 +223,15 @@
         const wasListeningActive = lastRenderedListeningActive;
         lastRenderedListeningActive = Boolean(args.listening_active);
         listeningActive = lastRenderedListeningActive;
+        if (wasListeningActive && !listeningActive) autoStopped = true;
+        if (listeningActive) autoStopped = false;
+        autoListen = Boolean(args.auto_listen);
+        segmentSilenceMs = Number(args.segment_silence_ms) > 0 ? Number(args.segment_silence_ms) : 5000;
+        if (autoListen) {
+          controls.querySelectorAll("button").forEach((button) => { button.style.display = "none"; });
+        } else {
+          controls.querySelectorAll("button").forEach((button) => { button.style.display = ""; });
+        }
         const answers = Array.isArray(args.video_answers) ? args.video_answers : [];
         const current = answers.find((item) => item.capture_id === captureId);
         if (current && !recognitionRunning) {
@@ -190,6 +240,15 @@
           preview.textContent = [finalText, interimText].filter(Boolean).join(" ");
         }
         setButtons();
+        if (autoListen && !autoStopped && SpeechRecognition && !listeningActive && !recognitionRunning && !restartScheduled && !fatalError) {
+          // Auto mode: listening is driven by args.auto_listen, not by a click.
+          listeningActive = true;
+          lastRenderedListeningActive = true;
+          if (!captureId) captureId = newCaptureId();
+          lastSpeechAt = Date.now();
+          beginRecognition();
+          return;
+        }
         if (listeningActive && !recognitionRunning && !restartScheduled) beginRecognition();
         if (!listeningActive && restartScheduled) {
           if (restartTimer) clearTimeout(restartTimer);
@@ -199,6 +258,7 @@
         if (!listeningActive && recognition && recognitionRunning) {
           recognition.stop();
         } else if (!listeningActive && wasListeningActive) {
+          if (finalText || interimText) capturedAt = new Date().toISOString();
           sendValue(finalText || interimText ? "captured" : "stopped");
         }
       });
