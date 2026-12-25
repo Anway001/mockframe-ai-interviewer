@@ -1,6 +1,44 @@
-# AI Mock Interviewer
+# MockFrame – Free AI Mock Interview Practice
 
-MockFrame is a resume-aware interview practice app served entirely by one Streamlit process. The landing page, authentication, demo sandbox, candidate setup, interview, and scorecard all run under `streamlit run app.py`; there is no Flask, FastAPI, Node, or separate static server.
+**Live demo:** [https://anway-mockframe.streamlit.app/](https://anway-mockframe.streamlit.app/)
+
+MockFrame is a free AI mock interviewer for resume-based mock interviews and technical interview practice. Upload a PDF or DOCX resume, choose a target role, and practice role-specific questions in Text mode or with an optional Beyond Presence video avatar. Every session ends with an actionable AI-powered scorecard covering technical depth, resume alignment, answer structure, and clarity.
+
+## Why MockFrame
+
+- **Free AI mock interview:** start practicing without a paid domain, paid hosting, or paid LLM plan. The app runs on Streamlit Community Cloud with free-tier Groq inference.
+- **Resume-based mock interview:** questions are grounded in the skills, projects, and experience extracted from your own resume.
+- **AI interview practice in two modes:** focused text Q&A or a face-to-face video avatar interview.
+- **Interview preparation tool with feedback:** rubric scores, strengths, gaps, next study actions, per-question breakdowns, and downloadable reports.
+- **Technical interview practice:** tailored questions for backend, data, and other technical roles, with optional job-description context.
+- **HR demo sandbox:** try the AI interviewer with sample candidate data before creating an account.
+
+## Features
+
+- **Resume upload and parsing:** in-memory PDF/DOCX text extraction (up to 5 MB), shown back for review before the interview starts.
+- **Role-specific AI interviewer:** Groq free-tier LLM analyzes your resume, target role, and optional job description to generate adaptive questions and follow-ups.
+- **Text Interview Mode:** fast multi-turn chat practice with answer-by-answer evaluation.
+- **Video Avatar Interview Mode (optional):** Beyond Presence embed with automatic transcript capture through the native conversation API, an external webhook transcript store, or browser speech recognition fallback.
+- **Interview scorecard:** overall score, four rubric categories, strengths, gaps, next study actions, and per-question feedback with stronger sample answers.
+- **Report export:** download the scorecard as Markdown or JSON; PDF export helpers live in `src/services/report_export.py`.
+- **Accounts and history:** email/password sign-up and login with salted scrypt hashes, plus local SQLite interview history.
+- **Demo sandbox:** three demo launches and five questions per run, with a scripted fallback when no Groq key is configured.
+- **Privacy-minded defaults:** resume files are kept in memory and are not written to disk.
+
+## Technology stack
+
+- **Python 3.11+**
+- **Streamlit** – one process serves the landing page, authentication, setup, interview, and scorecard.
+- **Groq API** – free-tier LLM inference with retries and model fallback handling.
+- **Beyond Presence** – optional video avatar embed and conversation transcript API.
+- **Pydantic** – structured resume and score schemas.
+- **pypdf / python-docx** – resume parsing.
+- **SQLite** – local auth and interview history for development.
+- **reportlab** – PDF report export.
+
+## Screenshots
+
+No screenshots are currently checked into the repository. The live landing page and demo sandbox are available at [https://anway-mockframe.streamlit.app/](https://anway-mockframe.streamlit.app/).
 
 ## Run locally
 
@@ -94,11 +132,22 @@ Sign-up requires a valid-looking email and a password of at least eight characte
 
 The demo preloads Maya Chen's sample resume and role. When configured, it runs the same live Groq interview and scorecard services as a normal session; this uses the configured API quota and has three launches/five questions per demo caps. HR can switch between Text and Beyond Presence video modes when the avatar URL is configured. Without a Groq key, it falls back to a scripted preview. Real resume uploads are size-limited to 5 MB, parsed in memory, and not saved as files. Real interview history is stored locally in SQLite and associated with the signed-in email; configure durable PostgreSQL/Supabase persistence before multi-instance production hosting.
 
+## SEO and discoverability
+
+The app is publicly reachable at [https://anway-mockframe.streamlit.app/](https://anway-mockframe.streamlit.app/). Search-engine optimizations are intentionally limited to methods Streamlit Community Cloud supports:
+
+- `st.set_page_config(page_title=...)` sets the page title (`MockFrame – Free AI Mock Interview Practice`) and favicon.
+- The landing page has one descriptive `H1`, keyword-aware `H2`/`H3` headings, an intro paragraph, feature descriptions, internal section navigation, a visible start-practice link, and a descriptive footer.
+- Streamlit Community Cloud prerenders the landing HTML for crawlers such as Googlebot and Bingbot, including the title, canonical URL, and Open Graph tags.
+- No sitemap, `robots.txt`, or verification file is added, because Community Cloud does not serve custom root-level files for apps.
+- A `<meta name="description">` tag and the Google Search Console HTML-tag verification meta tag cannot be placed in the top-level `<head>` of a `*.streamlit.app` app; `st.markdown` HTML renders in the body and Search Console's verification crawler receives the app shell. See [docs/SEO.md](docs/SEO.md) for the audit, limitations, and a free indexing checklist.
+
 ## Current file tree
 
 ```text
 .streamlit/config.toml             Streamlit light theme
-app.py                              Single-server router and Streamlit views
+app.py                              Single-server router, landing page, and Streamlit views
+docs/SEO.md                         SEO audit, Streamlit Cloud limitations, and free indexing checklist
 src/styles.py                       Shared palette and component styling
 src/models/schemas.py               Pydantic resume and score schemas
 src/services/auth.py                Local scrypt auth
@@ -132,5 +181,5 @@ python -m pytest -q
 A no-key visual/demo smoke check is also available with Streamlit's `AppTest`:
 
 ```powershell
-.\.venv\Scripts\python.exe -c "from streamlit.testing.v1 import AppTest; app=AppTest.from_file('app.py').run(); print('exceptions:', len(app.exception)); print('landing:', any('Make your next interview' in x.value for x in app.markdown))"
+.\.venv\Scripts\python.exe -c "from streamlit.testing.v1 import AppTest; app=AppTest.from_file('app.py').run(); print('exceptions:', len(app.exception)); print('landing:', any('Free AI mock interview practice' in x.value for x in app.markdown))"
 ```

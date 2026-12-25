@@ -11,7 +11,29 @@ import streamlit as st
 import streamlit.components.v1 as components
 from dotenv import load_dotenv
 
-st.set_page_config(page_title="MockFrame | AI Mock Interviewer", page_icon="M", layout="wide")
+SEO_TITLE = "MockFrame – Free AI Mock Interview Practice"
+SEO_DESCRIPTION = (
+    "Practice job interviews with MockFrame, a free AI mock interviewer. "
+    "Upload your resume, answer role-specific questions, try text or video interviews, "
+    "and receive actionable AI-powered feedback."
+)
+SEO_GITHUB_URL = "https://github.com/Anway001/mockframe-ai-interviewer"
+
+# Streamlit Community Cloud controls the document <head>, so st.set_page_config is the
+# supported place for the title and favicon. The description is used in the app menu
+# and as the landing page intro copy (Google can source snippets from visible copy).
+# Do not inject <meta> tags with st.markdown: they are rendered inside <body> and are
+# ignored by search engines and Search Console verification.
+st.set_page_config(
+    page_title=SEO_TITLE,
+    page_icon="🎤",
+    layout="wide",
+    menu_items={
+        "Get help": f"{SEO_GITHUB_URL}#readme",
+        "Report a bug": f"{SEO_GITHUB_URL}/issues",
+        "About": SEO_DESCRIPTION,
+    },
+)
 
 from src.models.schemas import ResumeAnalysis
 from src.services.auth import create_user, init_auth_db, verify_user
@@ -551,17 +573,17 @@ def render_landing_content():
     st.markdown('<div id="top"></div>', unsafe_allow_html=True)
     st.markdown(f'''<header class="mf-nav">
       <a class="mf-nav-brand" href="#top"><span class="mark">M</span><span>MockFrame</span></a>
-      <nav class="mf-nav-links" aria-label="Main navigation"><a href="#flow">Flow</a><a href="#modes">Modes</a><a href="#scoring">Scoring</a><a href="#auth-demo">Auth &amp; Demo</a><a href="#stack">Stack</a></nav>
+      <nav class="mf-nav-links" aria-label="Main navigation"><a href="#flow">How it works</a><a href="#modes">Interview modes</a><a href="#scoring">Scorecard</a><a href="#auth-demo">Demo</a><a href="#stack">Tech stack</a></nav>
             <div class="mf-nav-actions"><a class="mf-action mf-action-secondary" href="?mf_action=login">Login</a><a class="mf-action mf-action-secondary" href="?mf_action=demo">Try Free Demo</a><a class="mf-action mf-action-primary" href="?mf_action=start">Start Free Interview</a></div>
     </header>''', unsafe_allow_html=True)
 
     hero_left, hero_right = st.columns([1, 1], gap="large")
     with hero_left:
-        st.markdown('<p class="eyebrow">RESUME-AWARE INTERVIEW PRACTICE · ZERO COST TO START</p>', unsafe_allow_html=True)
-        st.markdown('<h1 class="hero-title">Make your next interview feel familiar.</h1>', unsafe_allow_html=True)
-        st.markdown('<p class="hero-copy">Practice for the role you want with questions grounded in your resume, adaptive follow-ups, and a clear scorecard you can use to improve.</p>', unsafe_allow_html=True)
-        st.markdown('<p class="stack-note"><b>One Python server.</b> Streamlit hosts the whole experience, Groq provides free-tier LLM inference, and Beyond Presence adds the optional video-avatar layer.</p>', unsafe_allow_html=True)
-        st.markdown('''<div class="mf-hero-actions"><a class="mf-action mf-action-primary" href="?mf_action=start">Start Free Interview</a><a class="mf-action mf-action-secondary" href="?mf_action=demo">Explore the demo</a></div>''', unsafe_allow_html=True)
+        st.markdown('<p class="eyebrow">FREE AI MOCK INTERVIEW · RESUME-BASED PRACTICE</p>', unsafe_allow_html=True)
+        st.markdown('<h1 class="hero-title">Free AI mock interview practice, built around your resume.</h1>', unsafe_allow_html=True)
+        st.markdown(f'<p class="hero-copy">{html.escape(SEO_DESCRIPTION)}</p>', unsafe_allow_html=True)
+        st.markdown('<p class="stack-note"><b>Made for technical interview practice.</b> Streamlit hosts the whole experience, Groq provides free-tier LLM inference for the AI interviewer, and Beyond Presence adds the optional video-avatar layer.</p>', unsafe_allow_html=True)
+        st.markdown('''<div class="mf-hero-actions"><a class="mf-action mf-action-primary" href="?mf_action=start">Start Free Mock Interview</a><a class="mf-action mf-action-secondary" href="?mf_action=demo">Explore the demo</a></div>''', unsafe_allow_html=True)
     with hero_right:
         with st.container(key="mf-preview-card"):
             st.markdown('<div class="preview-top"><span class="preview-label">INTERVIEW PREVIEW</span><span class="live-dot"></span><span class="preview-live">PRACTICE SESSION</span></div>', unsafe_allow_html=True)
@@ -571,12 +593,12 @@ def render_landing_content():
             else:
                 st.markdown('<div class="avatar-preview"><div class="avatar-orbit">BP</div><div><b>Beyond Presence</b><p>Video avatar connection is configured per deployment. Text mode stays ready as a fallback.</p></div></div><div class="preview-question">“Tell me about a project where reliability mattered more than raw speed.”</div>', unsafe_allow_html=True)
 
-    st.markdown('<section class="section-band" id="flow"><p class="eyebrow">FROM RESUME TO REHEARSAL</p><h2 class="section-title">Five steps. One focused practice session.</h2></section>', unsafe_allow_html=True)
+    st.markdown('<section class="section-band" id="flow"><p class="eyebrow">FROM RESUME TO REHEARSAL</p><h2 class="section-title">How the free AI mock interview works</h2><p class="section-lead">Go from your resume and target role to a complete practice session in five steps.</p></section>', unsafe_allow_html=True)
     flow = [
-        ("01", "Set the target", "Enter your name and target role. Add an optional job description to tune the interview to a specific opportunity."),
-        ("02", "Bring your resume", "Upload a PDF or DOCX (up to 5 MB). Text is extracted in memory and shown back for review."),
-        ("03", "Build role context", "Groq free-tier LLM reads skills, projects, achievements, experience, and potential gaps to tailor the questions."),
-        ("04", "Choose your room", "Use fast Text Interview Mode or try Video Avatar Mode with Beyond Presence. A clear fallback is always available."),
+        ("01", "Set the target", "Enter your name and target role. Add an optional job description to tailor this resume-based mock interview to a specific opportunity."),
+        ("02", "Upload your resume", "Upload a PDF or DOCX resume (up to 5 MB). Text is extracted in memory and shown back for review before the AI interviewer reads it."),
+        ("03", "Build role context", "Groq free-tier LLM reads skills, projects, achievements, experience, and potential gaps to tailor role-specific questions."),
+        ("04", "Choose your interview mode", "Practice in fast Text Interview Mode or try Video Avatar Mode with Beyond Presence. A clear text fallback is always available."),
         ("05", "Leave with a score", "Get an end-of-session score, rubric breakdown, strengths, improvements, question feedback, and downloadable reports."),
     ]
     for row in range(0, len(flow), 3):
@@ -585,15 +607,15 @@ def render_landing_content():
             with col:
                 st.markdown(f'<article class="step-item"><span class="step-number">{item[0]}</span><h3>{item[1]}</h3><p>{item[2]}</p></article>', unsafe_allow_html=True)
 
-    st.markdown('<section class="section-band" id="modes"><p class="eyebrow">PICK YOUR FORMAT</p><h2 class="section-title">Two ways to get interview-ready.</h2></section>', unsafe_allow_html=True)
+    st.markdown('<section class="section-band" id="modes"><p class="eyebrow">PICK YOUR FORMAT</p><h2 class="section-title">Two modes for AI interview practice</h2><p class="section-lead">Switch between focused text practice and a face-to-face AI interviewer without losing your resume context.</p></section>', unsafe_allow_html=True)
     text_col, video_col = st.columns(2, gap="large")
     with text_col:
-        st.markdown('<article class="mode-panel"><span class="mode-index">01 / TEXT</span><h3>Text Interview Mode</h3><p>Fast Groq-powered Q&amp;A with resume-aware questions, follow-up probing, and a simple chat interface. Best for focused practice and low-bandwidth sessions.</p><ul><li>Adaptive multi-turn questions</li><li>Answer-by-answer transcript</li><li>Graceful Groq quota and API error messages</li></ul></article>', unsafe_allow_html=True)
+        st.markdown('<article class="mode-panel"><span class="mode-index">01 / TEXT</span><h3>Text Interview Mode</h3><p>Fast Groq-powered Q&amp;A with resume-aware questions, follow-up probing, and a simple chat interface. Best for focused technical interview practice and low-bandwidth sessions.</p><ul><li>Adaptive multi-turn questions</li><li>Answer-by-answer transcript</li><li>Graceful Groq quota and API error messages</li></ul></article>', unsafe_allow_html=True)
     with video_col:
         embed_url, avatar_status = avatar_configuration()
-        st.markdown(f'<article class="mode-panel"><span class="mode-index">02 / VIDEO AVATAR</span><h3>Beyond Presence</h3><p>Face-to-face simulation through the Beyond Presence embed layer. Video and microphone availability depend on your configured provider session.</p><div class="status-line"><span class="status-mark">{"READY TO CONNECT" if embed_url else "TEXT FALLBACK READY"}</span><span>{avatar_status}</span></div><ul><li>Provider URL configured via environment or Streamlit secrets</li><li>Camera and microphone permissions remain in your browser</li><li>Switch to Text mode without losing resume context</li></ul></article>', unsafe_allow_html=True)
+        st.markdown(f'<article class="mode-panel"><span class="mode-index">02 / VIDEO AVATAR</span><h3>Video Avatar Interview Mode</h3><p>Face-to-face simulation with a Beyond Presence AI interviewer. Video and microphone availability depend on your configured provider session.</p><div class="status-line"><span class="status-mark">{"READY TO CONNECT" if embed_url else "TEXT FALLBACK READY"}</span><span>{avatar_status}</span></div><ul><li>Provider URL configured via environment or Streamlit secrets</li><li>Camera and microphone permissions remain in your browser</li><li>Switch to Text mode without losing resume context</li></ul></article>', unsafe_allow_html=True)
 
-    st.markdown('<section class="section-band" id="scoring"><p class="eyebrow">CLEAR, ACTIONABLE FEEDBACK</p><h2 class="section-title">See what is working. Know what to practice next.</h2></section>', unsafe_allow_html=True)
+    st.markdown('<section class="section-band" id="scoring"><p class="eyebrow">CLEAR, ACTIONABLE FEEDBACK</p><h2 class="section-title">Resume-based feedback and interview scorecard</h2><p class="section-lead">See what is working, know what to practice next, and download a report you can revisit before the real interview.</p></section>', unsafe_allow_html=True)
     score_left, score_right = st.columns([.82, 1.18], gap="large")
     with score_left:
         st.markdown('<div class="score-sample"><div class="score-sample-header"><span>SAMPLE SCORECARD</span><b>84 <small>/ 100</small></b></div>', unsafe_allow_html=True)
@@ -603,16 +625,16 @@ def render_landing_content():
     with score_right:
         st.markdown('<div class="feedback-columns"><div><h3>Strengths</h3><p>Clear project ownership</p><p>Specific technical trade-offs</p><p>Evidence-based verification</p></div><div><h3>Areas to improve</h3><p>Quantify production scale</p><p>Explain failure modes</p><p>Close with a concise summary</p></div></div><div class="download-preview">REPORT PREVIEW <span>Markdown + PDF downloads after your session</span></div>', unsafe_allow_html=True)
 
-    st.markdown('<section class="section-band" id="auth-demo"><p class="eyebrow">PRACTICE YOUR WAY</p><h2 class="section-title">Accounts for progress. A sandbox for a quick look.</h2></section>', unsafe_allow_html=True)
+    st.markdown('<section class="section-band" id="auth-demo"><p class="eyebrow">PRACTICE YOUR WAY</p><h2 class="section-title">Practice with an account or try the free demo</h2><p class="section-lead">Create a free account to keep your interview history, or open the no-signup demo sandbox to see the AI interviewer in action.</p></section>', unsafe_allow_html=True)
     auth_cols = st.columns(2, gap="large")
     with auth_cols[0]:
-        st.markdown('<article class="info-panel"><span class="mode-index">YOUR ACCOUNT</span><h3>Keep your practice organized</h3><p>Create an account with email and password to run interviews. Passwords are stored as salted scrypt hashes in local SQLite for development; the auth boundary is ready to move to an external database for production.</p><p>Interview history is currently local to the server. Future persistence can track score trends per user.</p></article>', unsafe_allow_html=True)
+        st.markdown('<article class="info-panel"><span class="mode-index">YOUR ACCOUNT</span><h3>Keep your practice organized</h3><p>Create a free account with email and password to run interviews and keep your practice history organized. Passwords are stored as salted scrypt hashes in local SQLite for development; the auth boundary is ready to move to an external database for production.</p><p>Interview history is currently local to the server. Future persistence can track score trends per user.</p></article>', unsafe_allow_html=True)
     with auth_cols[1]:
-        st.markdown('<article class="info-panel demo-panel"><span class="demo-badge">DEMO SANDBOX</span><h3>Let HR test the real AI</h3><p>One click loads a sample candidate, parsed resume, and role context. When GROQ_API_KEY is configured, the demo runs live resume analysis, adaptive interview questions, answer evaluation, and scorecard generation. This uses your Groq quota and is capped at three demo launches and five questions each.</p><p>Without a key, the scripted flow remains available. HR can also test Beyond Presence when its embed URL is configured, or continue in Text mode.</p></article>', unsafe_allow_html=True)
+        st.markdown('<article class="info-panel demo-panel"><span class="demo-badge">DEMO SANDBOX</span><h3>Try the AI interviewer with sample data</h3><p>One click loads a sample candidate, parsed resume, and role context. When GROQ_API_KEY is configured, the demo runs live resume analysis, adaptive interview questions, answer evaluation, and scorecard generation. This uses your Groq quota and is capped at three demo launches and five questions each.</p><p>Without a key, the scripted flow remains available. HR can also test Beyond Presence when its embed URL is configured, or continue in Text mode.</p></article>', unsafe_allow_html=True)
 
-    st.markdown('<section class="section-band" id="stack"><p class="eyebrow">BUILT FOR A SINGLE PROCESS</p><h2 class="section-title">Simple to run now. Ready to grow later.</h2></section>', unsafe_allow_html=True)
-    st.markdown('<div class="architecture-grid"><article><b>Python + Streamlit</b><p>One server serves landing, auth, setup, interview, and scorecard. No Flask, FastAPI, Node, or separate static host.</p></article><article><b>Groq free-tier LLM</b><p>Resume analysis, adaptive questions, and scoring with exponential retry for rate limits and model fallback handling.</p></article><article><b>Beyond Presence</b><p>Optional avatar embed, with explicit connection status and clean text-mode fallback.</p></article><article><b>Resume + scoring engines</b><p>In-memory PDF/DOCX extraction, structured Pydantic validation, a weighted rubric, and Markdown/PDF export.</p></article><article><b>Privacy + session handling</b><p>Resume files are not written to disk. Login hashes and interview history use local SQLite in development.</p></article><article><b>Roadmap</b><p>Streamlit Community Cloud or one VPS; PostgreSQL/Supabase history; interviewer portal for transcripts, rubrics, calibration notes; startup key checks and provider hardening.</p></article></div>', unsafe_allow_html=True)
-    st.markdown('''<footer class="landing-footer"><div class="landing-footer-inner"><span class="eyebrow">MOCKFRAME · PYTHON + GROQ + BEYOND PRESENCE</span><h2>Walk in prepared.</h2><p>One Streamlit server. A more deliberate way to practice.</p><div class="landing-footer-meta"><span>Resume-aware practice for focused hiring preparation</span><span>MockFrame · Interview practice platform</span></div></div></footer>''', unsafe_allow_html=True)
+    st.markdown('<section class="section-band" id="stack"><p class="eyebrow">BUILT FOR A SINGLE PROCESS</p><h2 class="section-title">A free interview preparation tool on one Python server</h2><p class="section-lead">MockFrame runs on Streamlit Community Cloud with free-tier Groq inference and an optional Beyond Presence video layer.</p></section>', unsafe_allow_html=True)
+    st.markdown('<div class="architecture-grid"><article><b>Python + Streamlit</b><p>One server serves landing, auth, setup, interview, and scorecard. No Flask, FastAPI, Node, or separate static host.</p></article><article><b>Groq free-tier LLM</b><p>Resume analysis, adaptive questions, and scoring with exponential retry for rate limits and model fallback handling.</p></article><article><b>Beyond Presence</b><p>Optional avatar embed, with explicit connection status and clean text-mode fallback.</p></article><article><b>Resume + scoring engines</b><p>In-memory PDF/DOCX extraction, structured Pydantic validation, a weighted rubric, and Markdown/PDF export.</p></article><article><b>Privacy + session handling</b><p>Resume files are not written to disk. Login hashes and interview history use local SQLite in development.</p></article><article><b>Deployment + roadmap</b><p>Live on Streamlit Community Cloud; next steps include PostgreSQL/Supabase history, interviewer portal for transcripts, rubrics, and calibration notes, plus startup key checks and provider hardening.</p></article></div>', unsafe_allow_html=True)
+    st.markdown(f'''<footer class="landing-footer"><div class="landing-footer-inner"><span class="eyebrow">MOCKFRAME · FREE AI MOCK INTERVIEWER</span><h2>Walk in prepared.</h2><p>MockFrame is a free interview preparation tool for resume-based mock interviews and technical interview practice, powered by Python, Streamlit, Groq, and Beyond Presence.</p><div class="landing-footer-actions"><a class="mf-action mf-action-primary" href="?mf_action=start">Start Free Mock Interview</a><a class="mf-action mf-action-secondary" href="{SEO_GITHUB_URL}" target="_blank" rel="noopener noreferrer">View source on GitHub</a></div><nav class="landing-footer-links" aria-label="Footer navigation"><a href="#flow">How it works</a><a href="#modes">Interview modes</a><a href="#scoring">Scorecard</a><a href="#auth-demo">Demo</a><a href="#stack">Tech stack</a><a href="?mf_action=login">Login</a></nav><div class="landing-footer-meta"><span>Resume-based mock interview practice for technical and behavioral roles</span><span>© 2026 MockFrame · Free AI interview practice</span></div></div></footer>''', unsafe_allow_html=True)
     st.stop()
 
 
